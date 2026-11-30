@@ -493,7 +493,7 @@ const PartsEssential = (() => {
 
         // ✅ Q-Code 형식 검증
         const q = String(r.Q_Code ?? '').trim().toUpperCase();
-        const QCODE_REGEX = /^[A-Z0-9]{8}-[A-Z0-9]{6}$/;
+        const QCODE_REGEX = /^[A-Z0-9]{4}-[A-Z0-9]{6}$/;
 
         if (!QCODE_REGEX.test(q)) {
             if (rowNode) {
