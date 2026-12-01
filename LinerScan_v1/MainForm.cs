@@ -75,7 +75,7 @@ namespace LinerScan
             // ✅ 프로그램 켜질 때 미리 연결
             TcpImgSender.Start("192.168.3.100", 9000);
 
-            string modelPath = Path.Combine(Application.StartupPath, "best_resnet50.onnx");
+            string modelPath = Path.Combine(Application.StartupPath, "best_classifier.onnx");
             classifier = new ImageClassifier(modelPath);
             LoadRoiFromConfig(); // ROI 정보 불러오기
 
