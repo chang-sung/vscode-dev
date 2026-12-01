@@ -58,6 +58,19 @@ namespace LinerScan.Cameras
         }
 
         /// <summary>
+        /// 스트림 정지 또는 재개 시 이전 프레임을 폐기합니다.
+        /// </summary>
+        public void Clear()
+        {
+            lock (gate)
+            {
+                frame?.Dispose();
+                frame = null;
+                timestamp = 0;
+            }
+        }
+
+        /// <summary>
         /// 잠금 안에서 보관 프레임을 해제하고 이후 저장과 조회를 차단합니다. 중복 호출이 가능합니다.
         /// </summary>
         public void Dispose()
