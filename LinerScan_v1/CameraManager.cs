@@ -104,15 +104,6 @@ namespace LinerScan.Cameras
             lock (cameraSync) return cameras.ContainsKey(number);
         }
 
-        public bool IsStreaming(int number)
-        {
-            lock (cameraSync)
-            {
-                DirectShowCamera camera;
-                return cameras.TryGetValue(number, out camera) && camera.IsStreaming;
-            }
-        }
-
         public long FirstFrameMilliseconds(int number)
         {
             lock (cameraSync)
