@@ -34,7 +34,7 @@ namespace LinerScan.Cameras
         }
 
         /// <summary>
-        /// 지정한 논리 번호의 카메라를 생성하고 캡처를 시작하여 관리 목록에 등록합니다.
+        /// 지정한 논리 번호의 카메라를 열고 스트림 정지 상태로 관리 목록에 등록합니다.
         /// 연결 실패 시 해당 카메라를 해제하고 오류를 기록하여 다른 카메라의 연결을 계속할 수 있게 합니다.
         /// </summary>
         private void Open(int number, string path)
@@ -44,7 +44,7 @@ namespace LinerScan.Cameras
             {
                 camera.Open();
                 cameras.Add(number, camera);
-                log?.Invoke($"CAM{number} DirectShow 연결: {path}");
+                log?.Invoke($"CAM{number} DirectShow 연결 (스트림 정지): {path}");
             }
             catch (Exception ex)
             {
@@ -74,6 +74,61 @@ namespace LinerScan.Cameras
                 }
 
                 Open(number, path);
+            }
+        }
+
+        /// <summary>카메라 연결은 유지한 채 선택한 스트림만 시작합니다.</summary>
+        public void StartStream(int number)
+        {
+            lock (cameraSync)
+            {
+                DirectShowCamera camera;
+                if (!cameras.TryGetValue(number, out camera))
+                    throw new InvalidOperationException($"CAM{number} 카메라가 연결되지 않았습니다.");
+                camera.StartStream();
+            }
+        }
+
+        /// <summary>선택한 카메라의 스트림만 멈춥니다.</summary>
+        public void StopStream(int number)
+        {
+            lock (cameraSync)
+            {
+                DirectShowCamera camera;
+                if (cameras.TryGetValue(number, out camera)) camera.StopStream();
+            }
+        }
+
+        public bool IsConnected(int number)
+        {
+            lock (cameraSync) return cameras.ContainsKey(number);
+        }
+
+        public bool IsStreaming(int number)
+        {
+            lock (cameraSync)
+            {
+                DirectShowCamera camera;
+                return cameras.TryGetValue(number, out camera) && camera.IsStreaming;
+            }
+        }
+
+        public long FirstFrameMilliseconds(int number)
+        {
+            lock (cameraSync)
+            {
+                DirectShowCamera camera;
+                return cameras.TryGetValue(number, out camera) ? camera.FirstFrameMilliseconds : -1;
+            }
+        }
+
+        /// <summary>닫힌 그래프를 다시 열고 새 스트림을 시작합니다.</summary>
+        public void ReconnectAndStart(int number)
+        {
+            lock (cameraSync)
+            {
+                Reconnect(number);
+                StartStream(number);
             }
         }
 
