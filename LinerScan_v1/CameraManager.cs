@@ -9,6 +9,8 @@ namespace LinerScan.Cameras
     {
         private readonly Dictionary<int, DirectShowCamera> cameras = new Dictionary<int, DirectShowCamera>();
         private readonly object cameraSync = new object();
+        private readonly int[] streamUsers = new int[3];
+        private readonly bool[] streamFaulted = new bool[3];
         private readonly Action<string> log;
         private CameraConfiguration configuration;
         /// <summary>
@@ -34,7 +36,7 @@ namespace LinerScan.Cameras
         }
 
         /// <summary>
-        /// 지정한 논리 번호의 카메라를 생성하고 캡처를 시작하여 관리 목록에 등록합니다.
+        /// 지정한 논리 번호의 카메라를 열어 정지된 캡처 그래프를 관리 목록에 등록합니다.
         /// 연결 실패 시 해당 카메라를 해제하고 오류를 기록하여 다른 카메라의 연결을 계속할 수 있게 합니다.
         /// </summary>
         private void Open(int number, string path)
@@ -64,6 +66,8 @@ namespace LinerScan.Cameras
                 if (configuration == null || (number != 1 && number != 2))
                     throw new InvalidOperationException($"CAM{number} 연결 설정이 없습니다.");
 
+                if (streamUsers[number] != 0)
+                    throw new InvalidOperationException($"CAM{number} 스트리밍 중에는 재연결할 수 없습니다.");
                 string path = number == 1 ? configuration.Camera1DevicePath : configuration.Camera2DevicePath;
                 DirectShowCamera oldCamera;
                 if (cameras.TryGetValue(number, out oldCamera))
@@ -73,8 +77,80 @@ namespace LinerScan.Cameras
                     catch (Exception ex) { log?.Invoke($"CAM{number} 연결 해제 오류: {ex.Message}"); }
                 }
 
+                streamFaulted[number] = false;
                 Open(number, path);
             }
+        }
+
+        /// <summary>
+        /// 카메라가 열려 있고 스트림 재개 실패가 없는지 확인합니다. 프레임 수신 여부와는 별도입니다.
+        /// </summary>
+        public bool IsOpen(int number)
+        {
+            lock (cameraSync)
+            {
+                DirectShowCamera camera;
+                return cameras.TryGetValue(number, out camera) && camera.IsOpen && !streamFaulted[number];
+            }
+        }
+
+        public bool IsStreaming(int number)
+        {
+            lock (cameraSync) return streamUsers[number] > 0;
+        }
+
+        public string GetDevicePath(int number)
+        {
+            lock (cameraSync)
+                return configuration == null ? null : number == 1 ? configuration.Camera1DevicePath : configuration.Camera2DevicePath;
+        }
+
+        /// <summary>
+        /// ROI와 PLC 요청이 겹쳐도 마지막 사용자가 끝날 때까지 스트림을 유지합니다.
+        /// 생성/정지는 DirectShow 그래프를 만든 UI 스레드에서 호출합니다.
+        /// </summary>
+        public void StartStreaming(int number)
+        {
+            lock (cameraSync)
+            {
+                DirectShowCamera camera;
+                if (!cameras.TryGetValue(number, out camera) || !camera.IsOpen)
+                    throw new InvalidOperationException($"CAM{number} 카메라 연결이 없습니다.");
+                if (streamFaulted[number])
+                    throw new InvalidOperationException($"CAM{number} 연결 복구를 기다리는 중입니다.");
+                if (streamUsers[number]++ != 0) return;
+                try { camera.StartStreaming(); }
+                catch
+                {
+                    streamUsers[number] = 0;
+                    streamFaulted[number] = true;
+                    throw;
+                }
+            }
+        }
+
+        public void StopStreaming(int number)
+        {
+            lock (cameraSync)
+            {
+                if (streamUsers[number] == 0) return;
+                if (--streamUsers[number] != 0) return;
+                DirectShowCamera camera;
+                if (cameras.TryGetValue(number, out camera))
+                {
+                    try { camera.StopStreaming(); }
+                    catch (Exception ex)
+                    {
+                        streamFaulted[number] = true;
+                        log?.Invoke($"CAM{number} 스트림 정지 실패: {ex.Message}");
+                    }
+                }
+            }
+        }
+
+        public void ReportStreamFailure(int number)
+        {
+            lock (cameraSync) streamFaulted[number] = true;
         }
 
         /// <summary>
@@ -111,7 +187,12 @@ namespace LinerScan.Cameras
             lock (cameraSync)
             {
                 try { foreach (var camera in cameras.Values) camera.Dispose(); }
-                finally { cameras.Clear(); }
+                finally
+                {
+                    cameras.Clear();
+                    Array.Clear(streamUsers, 0, streamUsers.Length);
+                    Array.Clear(streamFaulted, 0, streamFaulted.Length);
+                }
             }
         }
         /// <summary>

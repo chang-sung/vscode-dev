@@ -20,6 +20,8 @@ namespace LinerScan.Cameras
         private volatile string callbackError;
         private bool disposed;
         public string DevicePath { get; }
+        public bool IsOpen => !disposed && graph != null;
+        public bool IsStreaming => accepting;
         public bool IsReady => accepting && callbackError == null && frames.HasFreshFrame;
         public string LastError => callbackError;
 
@@ -29,7 +31,7 @@ namespace LinerScan.Cameras
         public DirectShowCamera(string devicePath) { DevicePath = devicePath; }
 
         /// <summary>
-        /// DevicePath로 소스 필터를 열고 SampleGrabber와 NullRenderer를 연결하여 캡처를 시작합니다.
+        /// DevicePath로 소스 필터를 열고 SampleGrabber와 NullRenderer를 연결합니다. 스트림은 정지 상태로 둡니다.
         /// 1600×1200 캡처 형식과 RGB24 출력을 설정하고 실제 프레임 크기·방향·stride를 저장합니다.
         /// 실패 시 생성된 자원을 해제하고 예외를 전달합니다. 해제된 인스턴스는 재사용할 수 없습니다.
         /// </summary>
@@ -76,10 +78,39 @@ namespace LinerScan.Cameras
                 Check(grabber.SetOneShot(false));
                 Check(grabber.SetBufferSamples(false));
                 Check(grabber.SetCallback(this, 1));
-                accepting = true;
-                Check(((IMediaControl)graph).Run());
+
             }
             catch { Dispose(); throw; }
+        }
+
+        /// <summary>
+        /// 연결된 그래프에서 스트리밍을 시작합니다. 이전 촬영의 프레임은 재사용하지 않습니다.
+        /// </summary>
+        public void StartStreaming()
+        {
+            if (!IsOpen) throw new InvalidOperationException("카메라가 열려있지 않습니다.");
+            if (accepting) return;
+            frames.Clear();
+            callbackError = null;
+            accepting = true;
+            try { Check(((IMediaControl)graph).Run()); }
+            catch
+            {
+                accepting = false;
+                frames.Clear();
+                throw;
+            }
+        }
+
+        /// <summary>
+        /// 연결된 그래프를 유지하면서 스트리밍을 정지하고 이전 프레임을 폐기합니다.
+        /// </summary>
+        public void StopStreaming()
+        {
+            if (!IsOpen || !accepting) return;
+            accepting = false;
+            try { Check(((IMediaControl)graph).Stop()); }
+            finally { frames.Clear(); }
         }
 
         /// <summary>
