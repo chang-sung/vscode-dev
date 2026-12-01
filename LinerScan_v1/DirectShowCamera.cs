@@ -1,4 +1,6 @@
 using System;
+using System.Diagnostics;
+using System.Threading;
 using System.Runtime.InteropServices;
 using DirectShowLib;
 using OpenCvSharp;
@@ -17,10 +19,15 @@ namespace LinerScan.Cameras
         private int width, height, stride;
         private bool bottomUp;
         private volatile bool accepting;
+        private volatile bool streaming;
+        private long streamStartedAt;
+        private long firstFrameMilliseconds = -1;
         private volatile string callbackError;
         private bool disposed;
         public string DevicePath { get; }
-        public bool IsReady => accepting && callbackError == null && frames.HasFreshFrame;
+        public bool IsStreaming => streaming;
+        public bool IsReady => streaming && callbackError == null && frames.HasFreshFrame;
+        public long FirstFrameMilliseconds => Interlocked.Read(ref firstFrameMilliseconds);
         public string LastError => callbackError;
 
         /// <summary>
@@ -29,7 +36,7 @@ namespace LinerScan.Cameras
         public DirectShowCamera(string devicePath) { DevicePath = devicePath; }
 
         /// <summary>
-        /// DevicePath로 소스 필터를 열고 SampleGrabber와 NullRenderer를 연결하여 캡처를 시작합니다.
+        /// DevicePath로 소스 필터를 열고 SampleGrabber와 NullRenderer를 연결한 뒤 스트림을 정지 상태로 둡니다.
         /// 1600×1200 캡처 형식과 RGB24 출력을 설정하고 실제 프레임 크기·방향·stride를 저장합니다.
         /// 실패 시 생성된 자원을 해제하고 예외를 전달합니다. 해제된 인스턴스는 재사용할 수 없습니다.
         /// </summary>
@@ -76,15 +83,45 @@ namespace LinerScan.Cameras
                 Check(grabber.SetOneShot(false));
                 Check(grabber.SetBufferSamples(false));
                 Check(grabber.SetCallback(this, 1));
-                accepting = true;
-                Check(((IMediaControl)graph).Run());
+                // 그래프는 연결 상태로 보관하고, 필요할 때만 스트림을 시작합니다.
+                Check(((IMediaControl)graph).Stop());
             }
             catch { Dispose(); throw; }
         }
 
+        /// <summary>기존 프레임을 버리고 새 프레임을 받을 준비를 한 뒤 스트림을 시작합니다.</summary>
+        public void StartStream()
+        {
+            if (disposed || graph == null) throw new InvalidOperationException("카메라가 연결되지 않았습니다.");
+            if (streaming) return;
+            frames.Clear();
+            callbackError = null;
+            Interlocked.Exchange(ref firstFrameMilliseconds, -1);
+            Interlocked.Exchange(ref streamStartedAt, Stopwatch.GetTimestamp());
+            accepting = true;
+            streaming = true;
+            try { Check(((IMediaControl)graph).Run()); }
+            catch
+            {
+                accepting = false;
+                streaming = false;
+                throw;
+            }
+        }
+
+        /// <summary>그래프 연결은 유지하고 스트림과 보관 프레임을 정지합니다.</summary>
+        public void StopStream()
+        {
+            if (disposed || graph == null || !streaming) return;
+            accepting = false;
+            streaming = false;
+            try { Check(((IMediaControl)graph).Stop()); }
+            finally { frames.Clear(); }
+        }
+
         /// <summary>
         /// 장치의 지원 형식을 조회하여 요청한 해상도로 설정합니다.
-        /// USB 대역폭을 줄이기 위해 MJPEG를 먼저 시도한 뒤 다른 VideoInfo 형식도 시도합니다.
+        /// 설비에서 확인한 1600×1200 YUY2 캡처 형식만 선택합니다.
         /// FPS는 선택된 장치 형식의 값을 유지하며, 적용 가능한 형식이 없으면 예외를 발생시킵니다.
         /// 조회용 비관리 메모리, 미디어 형식 및 COM 참조는 사용 후 해제합니다.
         /// </summary>
@@ -187,6 +224,8 @@ namespace LinerScan.Cameras
  
                     Cv2.Resize(oriented, normalized, new OpenCvSharp.Size(1600, 1200));
                     frames.Store(normalized);
+                    long elapsed = (Stopwatch.GetTimestamp() - Interlocked.Read(ref streamStartedAt)) * 1000 / Stopwatch.Frequency;
+                    Interlocked.CompareExchange(ref firstFrameMilliseconds, elapsed, -1);
                     callbackError = null;
                 }
             }
@@ -216,6 +255,7 @@ namespace LinerScan.Cameras
             if (disposed) return;
             disposed = true;
             accepting = false;
+            streaming = false;
             // Stop without holding the frame lock: Stop waits for streaming callbacks.
             try { if (graph != null) ((IMediaControl)graph).Stop(); }
             finally

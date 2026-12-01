@@ -1,6 +1,7 @@
 using LinerScan.Imaging;
 using LinerScan.Networking;
 using System;
+using System.Diagnostics;
 using System.IO;
 using System.Drawing;
 using System.Linq;
@@ -45,7 +46,9 @@ namespace LinerScan
         private readonly DateTime?[] cameraMissingSince = new DateTime?[3];
         private readonly DateTime[] lastReconnectAttempt = new DateTime[3];
         private readonly bool[] awaitingRecovery = new bool[3];
-        private static readonly TimeSpan CameraLostDelay = TimeSpan.FromSeconds(1);
+        private readonly int[] streamUsers = new int[3];
+        private readonly bool[] firstFrameLogged = new bool[3];
+        private static readonly TimeSpan CameraLostDelay = TimeSpan.FromSeconds(2);
         private static readonly TimeSpan CameraRetryInterval = TimeSpan.FromSeconds(30);
         private bool exitRequested = false;
 
@@ -224,25 +227,53 @@ namespace LinerScan
 
             int number = insp1 == 1 && !inspectionFailedAwaitingReset[1] ? 1
                 : insp2 == 1 && !inspectionFailedAwaitingReset[2] ? 2 : 0;
-            if (number == 0 || cameraManager == null || !cameraManager.IsReady(number)) return;
+            if (number == 0 || cameraManager == null) return;
 
-                // ROI 설정 읽기, 촬영/크롭, 추론, 이미지 저장 예외는 해당 검사만 실패 처리합니다.
+            try
+            {
+                // DirectShow 그래프의 생명주기는 UI 스레드에서만 변경합니다.
+                Invoke(new Action(() => StartCameraStream(number)));
+                if (!WaitForFirstFrame(number))
+                    throw new InvalidOperationException($"CAM{number} 재연결 후에도 첫 프레임을 받지 못했습니다.");
+
                 LoadRoiFromConfig();
                 string result = number == 1 ? RunInference1FromPLC() : RunInference2FromPLC();
                 CheckPlcStop();
-            
-            if (result.StartsWith("❌"))
+                if (result.StartsWith("❌"))
+                    throw new InvalidOperationException(result);
+
+                SetPlcDevice(number == 1 ? "R25010.0" : "R25010.5", 0);
+                SetPlcDevice(number == 1 ? "R25010.3" : "R25010.8", 1);
+            }
+            catch (OperationCanceledException) when (plcStop.IsSet) { throw; }
+            catch (Exception ex)
             {
                 inspectionFailedAwaitingReset[number] = true;
-                LogText(number + "열 검사 실패 (PLC 감시 계속): " + result +
+                LogText(number + "열 검사 실패 (PLC 감시 계속): " + ex.Message +
                     " 시작 비트 OFF 후 다음 요청 대기.");
-                // 결과/완료 비트와 시작 비트는 변경하지 않습니다.
-                // 설비의 기존 타임아웃 알람 및 엔지니어 조치에 맡깁니다.
-                return;
+                // 실패 시 PLC 결과/완료 비트는 변경하지 않습니다.
             }
+            finally
+            {
+                if (!closing && IsHandleCreated)
+                {
+                    try { Invoke(new Action(() => StopCameraStream(number))); }
+                    catch (Exception ex) { LogText($"CAM{number} 스트림 정지 오류: {ex.Message}"); }
+                }
+            }
+        }
 
-            SetPlcDevice(number == 1 ? "R25010.0" : "R25010.5", 0);
-            SetPlcDevice(number == 1 ? "R25010.3" : "R25010.8", 1);
+        private bool WaitForFirstFrame(int number)
+        {
+            // 500ms UI 상태 감시가 2초 후 재연결을 수행할 시간을 포함합니다.
+            var timeout = Stopwatch.StartNew();
+            while (timeout.ElapsedMilliseconds < 5000)
+            {
+                CheckPlcStop();
+                if (cameraManager.IsReady(number)) return true;
+                WaitForCapture(50);
+            }
+            return false;
         }
 
         private void InitializeCameras()
@@ -272,21 +303,76 @@ namespace LinerScan
             CameraStatusTimer_Tick(this, EventArgs.Empty);
         }
 
+        // 카메라 그래프의 시작/정지는 UI 스레드에서만 호출합니다.
+        private void StartCameraStream(int number)
+        {
+            if (closing) throw new OperationCanceledException();
+            streamUsers[number]++;
+            if (streamUsers[number] > 1) return;
+            firstFrameLogged[number] = false;
+            cameraMissingSince[number] = DateTime.UtcNow;
+            try
+            {
+                cameraManager.StartStream(number);
+                LogText($"CAM{number} 스트림 시작 / 첫 프레임 대기");
+            }
+            catch (Exception ex)
+            {
+                LogText($"CAM{number} 스트림 시작 실패: {ex.Message}; 재연결 시도");
+                lastReconnectAttempt[number] = DateTime.UtcNow;
+                awaitingRecovery[number] = true;
+                cameraMissingSince[number] = DateTime.UtcNow;
+                try { cameraManager.ReconnectAndStart(number); }
+                catch (Exception retryEx)
+                {
+                    LogText($"CAM{number} 재연결 오류: {retryEx.Message}");
+                }
+            }
+        }
+
+        private void StopCameraStream(int number)
+        {
+            if (streamUsers[number] == 0) return;
+            streamUsers[number]--;
+            if (streamUsers[number] > 0) return;
+            LogFirstFrame(number);
+            try { cameraManager?.StopStream(number); }
+            finally
+            {
+                cameraMissingSince[number] = null;
+                awaitingRecovery[number] = false;
+                LogText($"CAM{number} 스트림 정지");
+            }
+        }
+
+        private void LogFirstFrame(int number)
+        {
+            if (firstFrameLogged[number] || cameraManager == null) return;
+            long elapsed = cameraManager.FirstFrameMilliseconds(number);
+            if (elapsed < 0) return;
+            firstFrameLogged[number] = true;
+            LogText($"CAM{number} RUN 후 첫 유효 프레임 수신: {elapsed}ms");
+        }
+
         private void CameraStatusTimer_Tick(object sender, EventArgs e)
         {
-            if (closing) return;
-            bool ready1 = CheckAndRecoverCamera(1);
-            bool ready2 = CheckAndRecoverCamera(2);
-            Label_CAM1_Status.Text = ready1 ? "CAM1 정상 연결" : "CAM1 프레임 없음 / 복구 시도 중";
-            Label_CAM2_Status.Text = ready2 ? "CAM2 정상 연결" : "CAM2 프레임 없음 / 복구 시도 중";
-            Label_CAM1_Status.ForeColor = ready1 ? Color.Green : Color.Red;
-            Label_CAM2_Status.ForeColor = ready2 ? Color.Green : Color.Red;
+            if (closing || cameraManager == null) return;
+            for (int number = 1; number <= 2; number++)
+            {
+                bool active = streamUsers[number] > 0;
+                bool ready = active && CheckAndRecoverCamera(number);
+                bool connected = cameraManager.IsConnected(number);
+                Label label = number == 1 ? Label_CAM1_Status : Label_CAM2_Status;
+                label.Text = ready ? $"CAM{number} 프레임 정상" :
+                    !active ? (connected ? $"CAM{number} 연결 / 스트림 정지" : $"CAM{number} 연결 없음") :
+                    $"CAM{number} 프레임 대기 / 복구 시도 중";
+                label.ForeColor = ready || (!active && connected) ? Color.Green : Color.Red;
+            }
         }
 
         private bool CheckAndRecoverCamera(int number)
         {
-            if (cameraManager == null) return false;
-
+            LogFirstFrame(number);
             if (cameraManager.IsReady(number))
             {
                 if (awaitingRecovery[number])
@@ -309,17 +395,13 @@ namespace LinerScan
 
             lastReconnectAttempt[number] = now;
             awaitingRecovery[number] = true;
-            LogText($"CAM{number} 카메라 재연결 시도");
-            try
-            {
-                cameraManager.Reconnect(number);
-            }
-            catch (Exception ex)
-            {
-                LogText($"CAM{number} 카메라 재연결 오류: {ex.Message}");
-            }
+            firstFrameLogged[number] = false;
+            cameraMissingSince[number] = now;
+            LogText($"CAM{number} 2초간 새 프레임 없음 / 재연결 시도");
+            try { cameraManager.ReconnectAndStart(number); }
+            catch (Exception ex) { LogText($"CAM{number} 카메라 재연결 오류: {ex.Message}"); }
 
-            // 새 그래프가 열려도 실제 프레임이 들어오기 전까지는 복구로 판단하지 않습니다.
+            // 그래프 연결만으로 복구를 판정하지 않고 새 프레임을 확인합니다.
             return false;
         }
 
@@ -572,9 +654,14 @@ namespace LinerScan
 
         private void OpenRoiSettings(int number)
         {
-            if (closing) return;
-            using (var roiForm = new RoiForm(number, () => GetLatestFrameClone(number)))
-                roiForm.ShowDialog(this);
+            if (closing || cameraManager == null) return;
+            StartCameraStream(number);
+            try
+            {
+                using (var roiForm = new RoiForm(number, () => GetLatestFrameClone(number)))
+                    roiForm.ShowDialog(this);
+            }
+            finally { StopCameraStream(number); }
         }
 
         private void LogText(string message)
