@@ -372,9 +372,9 @@ namespace LinerScan
 
         private bool CheckAndRecoverCamera(int number)
         {
+            LogFirstFrame(number);
             if (cameraManager.IsReady(number))
             {
-                LogFirstFrame(number);
                 if (awaitingRecovery[number])
                     LogText($"CAM{number} 프레임 수신 복구 완료");
                 awaitingRecovery[number] = false;
