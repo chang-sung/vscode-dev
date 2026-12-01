@@ -39,7 +39,7 @@ namespace LinerScan.Cameras
         }
 
         /// <summary>
-        /// 해제되지 않은 프레임이 있고 마지막 저장 이후 2초 미만인지 판정합니다.
+        /// 해제되지 않은 프레임이 있고 마지막 저장 이후 1초 미만인지 판정합니다.
         /// 시스템 시각 변경의 영향을 받지 않는 Stopwatch 시간을 사용하며, gate 잠금 안에서 호출해야 합니다.
         /// </summary>
         private bool IsFresh()
@@ -55,6 +55,17 @@ namespace LinerScan.Cameras
         public Mat GetClone()
         {
             lock (gate) return IsFresh() ? frame.Clone() : null;
+        }
+
+        /// <summary>스트림 재시작 전 이전 프레임과 수신 시각을 비웁니다.</summary>
+        public void Clear()
+        {
+            lock (gate)
+            {
+                frame?.Dispose();
+                frame = null;
+                timestamp = 0;
+            }
         }
 
         /// <summary>
