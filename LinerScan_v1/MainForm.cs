@@ -48,7 +48,8 @@ namespace LinerScan
         private readonly bool[] awaitingRecovery = new bool[3];
         private readonly int[] streamUsers = new int[3];
         private readonly bool[] firstFrameLogged = new bool[3];
-        private static readonly TimeSpan CameraLostDelay = TimeSpan.FromSeconds(5);
+        private readonly bool[] firstRawFrameLogged = new bool[3];
+        private static readonly TimeSpan CameraLostDelay = TimeSpan.FromSeconds(2);
         private static readonly TimeSpan CameraRetryInterval = TimeSpan.FromSeconds(30);
         private bool exitRequested = false;
 
@@ -229,6 +230,7 @@ namespace LinerScan
                 : insp2 == 1 && !inspectionFailedAwaitingReset[2] ? 2 : 0;
             if (number == 0 || cameraManager == null) return;
 
+            var inspectionTimer = Stopwatch.StartNew();
             try
             {
                 // DirectShow 그래프의 생명주기는 UI 스레드에서만 변경합니다.
@@ -244,6 +246,7 @@ namespace LinerScan
 
                 SetPlcDevice(number == 1 ? "R25010.0" : "R25010.5", 0);
                 SetPlcDevice(number == 1 ? "R25010.3" : "R25010.8", 1);
+                LogText($"CAM{number} PLC 검사 완료 응답 시간: {inspectionTimer.ElapsedMilliseconds}ms");
             }
             catch (OperationCanceledException) when (plcStop.IsSet) { throw; }
             catch (Exception ex)
@@ -265,10 +268,10 @@ namespace LinerScan
 
         private bool WaitForFirstFrame(int number)
         {
-            // RUN 후 2초간 안정화하고 5초 시점에 재연결한 경우까지 기다립니다.
-            // PLC의 10초 제한을 고려하여 첫 프레임 대기 전체는 8초로 제한합니다.
+            // 원본 프레임이 2초간 없으면 UI 감시에서 재연결합니다.
+            // 재연결 후의 2초 안정화까지 포함하여 최대 6초 대기합니다.
             var timeout = Stopwatch.StartNew();
-            while (timeout.ElapsedMilliseconds < 8000)
+            while (timeout.ElapsedMilliseconds < 6000)
             {
                 CheckPlcStop();
                 if (cameraManager.IsReady(number)) return true;
@@ -311,6 +314,7 @@ namespace LinerScan
             streamUsers[number]++;
             if (streamUsers[number] > 1) return;
             firstFrameLogged[number] = false;
+            firstRawFrameLogged[number] = false;
             cameraMissingSince[number] = DateTime.UtcNow;
             try
             {
@@ -348,7 +352,17 @@ namespace LinerScan
 
         private void LogFirstFrame(int number)
         {
-            if (firstFrameLogged[number] || cameraManager == null) return;
+            if (cameraManager == null) return;
+            if (!firstRawFrameLogged[number])
+            {
+                long rawElapsed = cameraManager.FirstRawFrameMilliseconds(number);
+                if (rawElapsed >= 0)
+                {
+                    firstRawFrameLogged[number] = true;
+                    LogText($"CAM{number} RUN 후 첫 원본 프레임 수신: {rawElapsed}ms");
+                }
+            }
+            if (firstFrameLogged[number]) return;
             long elapsed = cameraManager.FirstFrameMilliseconds(number);
             if (elapsed < 0) return;
             firstFrameLogged[number] = true;
@@ -383,6 +397,13 @@ namespace LinerScan
                 return true;
             }
 
+            // 안정화 중에도 원본 프레임이 계속 오면 카메라는 연결된 상태입니다.
+            if (cameraManager.HasRecentRawFrame(number))
+            {
+                cameraMissingSince[number] = null;
+                return false;
+            }
+
             DateTime now = DateTime.UtcNow;
             if (!cameraMissingSince[number].HasValue)
             {
@@ -397,8 +418,9 @@ namespace LinerScan
             lastReconnectAttempt[number] = now;
             awaitingRecovery[number] = true;
             firstFrameLogged[number] = false;
+            firstRawFrameLogged[number] = false;
             cameraMissingSince[number] = now;
-            LogText($"CAM{number} 5초간 새 프레임 없음 / 재연결 시도");
+            LogText($"CAM{number} 2초간 원본 프레임 없음 / 재연결 시도");
             try { cameraManager.ReconnectAndStart(number); }
             catch (Exception ex) { LogText($"CAM{number} 카메라 재연결 오류: {ex.Message}"); }
 
