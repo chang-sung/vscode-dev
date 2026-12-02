@@ -22,6 +22,7 @@ namespace LinerScan.Cameras
         private volatile bool streaming;
         private long streamStartedAt;
         private long firstFrameMilliseconds = -1;
+        private const long StreamWarmupMilliseconds = 2000;
         private volatile string callbackError;
         private bool disposed;
         public string DevicePath { get; }
@@ -214,6 +215,9 @@ namespace LinerScan.Cameras
             if (!accepting) return 0;
             try
             {
+                // RUN 직후 화면이 안정화될 때까지 수신한 프레임은 검사에 사용하지 않습니다.
+                long elapsed = (Stopwatch.GetTimestamp() - Interlocked.Read(ref streamStartedAt)) * 1000 / Stopwatch.Frequency;
+                if (elapsed < StreamWarmupMilliseconds) return 0;
                 if (buffer == IntPtr.Zero || length < checked(stride * height)) return 0;
                 using (var raw = Mat.FromPixelData(height, width, MatType.CV_8UC3, buffer, stride))
                 using (var oriented = new Mat())
@@ -224,7 +228,6 @@ namespace LinerScan.Cameras
  
                     Cv2.Resize(oriented, normalized, new OpenCvSharp.Size(1600, 1200));
                     frames.Store(normalized);
-                    long elapsed = (Stopwatch.GetTimestamp() - Interlocked.Read(ref streamStartedAt)) * 1000 / Stopwatch.Frequency;
                     Interlocked.CompareExchange(ref firstFrameMilliseconds, elapsed, -1);
                     callbackError = null;
                 }
