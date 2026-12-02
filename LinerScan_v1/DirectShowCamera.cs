@@ -22,6 +22,8 @@ namespace LinerScan.Cameras
         private volatile bool streaming;
         private long streamStartedAt;
         private long firstFrameMilliseconds = -1;
+        private long firstRawFrameMilliseconds = -1;
+        private long lastRawFrameAt;
         private const long StreamWarmupMilliseconds = 2000;
         private volatile string callbackError;
         private bool disposed;
@@ -29,6 +31,16 @@ namespace LinerScan.Cameras
         public bool IsStreaming => streaming;
         public bool IsReady => streaming && callbackError == null && frames.HasFreshFrame;
         public long FirstFrameMilliseconds => Interlocked.Read(ref firstFrameMilliseconds);
+        public long FirstRawFrameMilliseconds => Interlocked.Read(ref firstRawFrameMilliseconds);
+        public bool HasRecentRawFrame
+        {
+            get
+            {
+                long receivedAt = Interlocked.Read(ref lastRawFrameAt);
+                return streaming && receivedAt != 0 &&
+                    (Stopwatch.GetTimestamp() - receivedAt) / (double)Stopwatch.Frequency < 1;
+            }
+        }
         public string LastError => callbackError;
 
         /// <summary>
@@ -98,6 +110,8 @@ namespace LinerScan.Cameras
             frames.Clear();
             callbackError = null;
             Interlocked.Exchange(ref firstFrameMilliseconds, -1);
+            Interlocked.Exchange(ref firstRawFrameMilliseconds, -1);
+            Interlocked.Exchange(ref lastRawFrameAt, 0);
             Interlocked.Exchange(ref streamStartedAt, Stopwatch.GetTimestamp());
             accepting = true;
             streaming = true;
@@ -215,10 +229,13 @@ namespace LinerScan.Cameras
             if (!accepting) return 0;
             try
             {
-                // RUN 직후 화면이 안정화될 때까지 수신한 프레임은 검사에 사용하지 않습니다.
-                long elapsed = (Stopwatch.GetTimestamp() - Interlocked.Read(ref streamStartedAt)) * 1000 / Stopwatch.Frequency;
-                if (elapsed < StreamWarmupMilliseconds) return 0;
+                // 원본 프레임은 즉시 연결 감시에 사용하고, 영상은 2초 뒤부터 검사에 사용합니다.
+                long now = Stopwatch.GetTimestamp();
+                long elapsed = (now - Interlocked.Read(ref streamStartedAt)) * 1000 / Stopwatch.Frequency;
                 if (buffer == IntPtr.Zero || length < checked(stride * height)) return 0;
+                Interlocked.Exchange(ref lastRawFrameAt, now);
+                Interlocked.CompareExchange(ref firstRawFrameMilliseconds, elapsed, -1);
+                if (elapsed < StreamWarmupMilliseconds) return 0;
                 using (var raw = Mat.FromPixelData(height, width, MatType.CV_8UC3, buffer, stride))
                 using (var oriented = new Mat())
                 using (var normalized = new Mat())
