@@ -22,12 +22,25 @@ namespace LinerScan.Cameras
         private volatile bool streaming;
         private long streamStartedAt;
         private long firstFrameMilliseconds = -1;
+        private long firstRawFrameMilliseconds = -1;
+        private long lastRawFrameAt;
+        private const long StreamWarmupMilliseconds = 2000;
         private volatile string callbackError;
         private bool disposed;
         public string DevicePath { get; }
         public bool IsStreaming => streaming;
         public bool IsReady => streaming && callbackError == null && frames.HasFreshFrame;
         public long FirstFrameMilliseconds => Interlocked.Read(ref firstFrameMilliseconds);
+        public long FirstRawFrameMilliseconds => Interlocked.Read(ref firstRawFrameMilliseconds);
+        public bool HasRecentRawFrame
+        {
+            get
+            {
+                long receivedAt = Interlocked.Read(ref lastRawFrameAt);
+                return streaming && receivedAt != 0 &&
+                    (Stopwatch.GetTimestamp() - receivedAt) / (double)Stopwatch.Frequency < 1;
+            }
+        }
         public string LastError => callbackError;
 
         /// <summary>
@@ -97,6 +110,8 @@ namespace LinerScan.Cameras
             frames.Clear();
             callbackError = null;
             Interlocked.Exchange(ref firstFrameMilliseconds, -1);
+            Interlocked.Exchange(ref firstRawFrameMilliseconds, -1);
+            Interlocked.Exchange(ref lastRawFrameAt, 0);
             Interlocked.Exchange(ref streamStartedAt, Stopwatch.GetTimestamp());
             accepting = true;
             streaming = true;
@@ -214,7 +229,13 @@ namespace LinerScan.Cameras
             if (!accepting) return 0;
             try
             {
+                // 원본 프레임은 즉시 연결 감시에 사용하고, 영상은 2초 뒤부터 검사에 사용합니다.
+                long now = Stopwatch.GetTimestamp();
+                long elapsed = (now - Interlocked.Read(ref streamStartedAt)) * 1000 / Stopwatch.Frequency;
                 if (buffer == IntPtr.Zero || length < checked(stride * height)) return 0;
+                Interlocked.Exchange(ref lastRawFrameAt, now);
+                Interlocked.CompareExchange(ref firstRawFrameMilliseconds, elapsed, -1);
+                if (elapsed < StreamWarmupMilliseconds) return 0;
                 using (var raw = Mat.FromPixelData(height, width, MatType.CV_8UC3, buffer, stride))
                 using (var oriented = new Mat())
                 using (var normalized = new Mat())
@@ -224,7 +245,6 @@ namespace LinerScan.Cameras
  
                     Cv2.Resize(oriented, normalized, new OpenCvSharp.Size(1600, 1200));
                     frames.Store(normalized);
-                    long elapsed = (Stopwatch.GetTimestamp() - Interlocked.Read(ref streamStartedAt)) * 1000 / Stopwatch.Frequency;
                     Interlocked.CompareExchange(ref firstFrameMilliseconds, elapsed, -1);
                     callbackError = null;
                 }
