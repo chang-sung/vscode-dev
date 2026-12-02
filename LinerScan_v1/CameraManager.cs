@@ -104,6 +104,24 @@ namespace LinerScan.Cameras
             lock (cameraSync) return cameras.ContainsKey(number);
         }
 
+        public bool HasRecentRawFrame(int number)
+        {
+            lock (cameraSync)
+            {
+                DirectShowCamera camera;
+                return cameras.TryGetValue(number, out camera) && camera.HasRecentRawFrame;
+            }
+        }
+
+        public long FirstRawFrameMilliseconds(int number)
+        {
+            lock (cameraSync)
+            {
+                DirectShowCamera camera;
+                return cameras.TryGetValue(number, out camera) ? camera.FirstRawFrameMilliseconds : -1;
+            }
+        }
+
         public long FirstFrameMilliseconds(int number)
         {
             lock (cameraSync)
